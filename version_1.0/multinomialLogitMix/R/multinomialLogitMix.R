@@ -42,10 +42,117 @@ expected_complete_LL <- function(y, X, b, w, pr){
 	}
 }
 
-newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 5, verbose = FALSE, ystat = .ystat(y)){
+newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, verbose = FALSE, ystat = .ystat(y)){
 
-		if(method == 5){
-#		ridge + adjust step size + complete log-ll evaluation
+		if(method == 6){
+#		ridge + adjust step size (for each cluster) + complete log-ll evaluation
+	#	Input
+	#---------------------------------------------------------------------------
+	#	b:	Regression coefficients on the previous iteration of the EM
+	#		format:	(D-1) x p x K array
+	#	w:	posterior probabilities computed at the E-step
+	#		format:	n x K matrix (row-sums=1)
+	#	maxNR:	Maximum number of NR loops
+	#		format:	positive integer
+	#---------------------------------------------------------------------------
+	#
+	#	Output
+	#
+	#---------------------------------------------------------------------------
+	#	b:	updated values of b
+	#	theta:	corresponding multinomial prob per subject (n x D x K array)
+	#---------------------------------------------------------------------------
+		n <- dim(w)[1]
+		p <- dim(b)[2]
+		K <- dim(b)[3]
+		D <- dim(b)[1]+1
+		J <- dim(b)[1]
+		SecondDerivative <- matrix(data = NA, J*p, J*p)
+		theta <- array(data = NA, dim = c(n, D, K))
+		llValues <- numeric(maxNR+1)
+		nr_iterations <- 0
+
+		pr <- colMeans(w)
+		# initial state
+		cllConst <- n * sum(pr * log(pr)) + sum(ystat$mn)
+		cll <- numeric(K)
+		for(k in 1:K){
+			theta[,,k] <- cbind(tcrossprod(X, b[,,k]), 0)
+			theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
+			cll[k] <- sum(w[,k] * rowSums(y * theta[,,k]))
+		}
+		llValues[1] <- sum(cll) + cllConst
+		if(verbose){print(llValues[1])}
+		R <- rep(R0, K)
+		llDIFF <- rep(100, K)
+		b_diff <- b[,,1]
+		b_next <- b
+		z <- rep(0, K)
+		while (nr_iterations < maxNR && sum(llDIFF) > 0.1) {
+			nr_iterations <- nr_iterations + 1
+			cll_old <- cll
+			for (k in 1:K) {
+				if (llDIFF[k] < 0.1) {
+					# one cluster has converged
+					z[k] <- R[k] <- NA
+					llDIFF[k] <- 0
+					next
+				}
+				G <- exp(theta[, 1:J, k])
+				wX <- w[,k] * ystat$s * X
+				FirstDerivative <- crossprod(y[,-D], X * w[,k]) - crossprod(G, wX)
+				for (r in 1:p) {
+					for (h in r:p) {
+						nocturnus <- wX[,r] * X[,h] * G
+						SecondDerivative[(r-1) * J + 1:J, (h-1) * J + 1:J] <-
+							crossprod(nocturnus, G) - diag(colSums(nocturnus))
+					}
+				}
+				lambda.1 <- .find_max_eigenvalue(SecondDerivative)
+				norm.SS <- sqrt(sum(FirstDerivative^2))
+				z[k] <- -1
+				while (z[k] < 0) {
+					alpha <- max(0, lambda.1 + R[k] * norm.SS)
+					# compute modified Hessian
+					Ha <- SecondDerivative - alpha * diag(J*p)
+					# N-R update
+					invHa <- tryCatch(chol2inv(chol(-Ha)), error = function(e) -solve(Ha))
+					b_diff[] <- invHa %*% c(FirstDerivative)
+					b_next[,,k] <- b[,,k] + b_diff
+					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
+					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
+					cll[k] <- sum(w[,k] * rowSums(y * theta[,,k]))
+					llDIFF[k] <- cll[k] - cll_old[k]
+					# quadratic approximation of the log-likelihood change
+					delta.ll.LQA <- sum((FirstDerivative + b_diff * alpha) * b_diff) / 2
+					z[k] <- llDIFF[k] / delta.ll.LQA
+					if (z[k] < 0) R[k] <- R[k] * 2
+				}
+			}
+			b <- b_next
+			llValues[nr_iterations + 1] <- sum(cll) + cllConst
+			if(verbose){cat(paste0('i = ', nr_iterations, ', logL = ', round(llValues[nr_iterations + 1],2),
+				', R = ', paste(R, collapse = ":"), ', llDIFF = ', paste(round(llDIFF,2), collapse = ":"),
+				', z = ', paste(round(z,3), collapse = ":")), '\n')}
+			# adjust R
+			for (k in 1:K) {
+				if (is.na(z[k])) next
+				if (abs(z[k] - 1) < 0.3) {
+					R[k] <- R[k] * 0.5
+				} else if (z[k] > 2) {
+					R[k] <- R[k] * 2
+				}
+			}
+		}
+		result <- vector('list', length=3)
+		result[[1]] <- b
+		result[[2]] <- theta
+		result[[3]] <- llValues[1:(nr_iterations+1)]
+		names(result) <- c('b','theta','ll')
+		return(result)
+
+	} else if(method == 5){
+#		ridge + adjust step size (in lockstep) + complete log-ll evaluation
 	#	Input
 	#---------------------------------------------------------------------------
 	#	b:	Regression coefficients on the previous iteration of the EM
@@ -381,11 +488,12 @@ mixLoglikelihood_GLM <- function (y, theta, pi, ystat = .ystat(y)){
     for (k in seq_along(pi)) {
         ef[, k] <- ef[, k] + rowSums(y * theta[,,k])
     }
-    list(ll = sum(rowLogSumExps(ef)), log_weighted_density_k = ef)
+		ll <- rowLogSumExps(ef)
+    list(ll = sum(ll), weight = exp(ef - ll), log_weighted_density_k = ef)
 }
 
 
-multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, emthreshold = 1e-8, maxNR = 5, verbose = FALSE, R0, method, ystat = ystat){
+multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, emthreshold = 1e-8, maxNR = 5, verbose = FALSE, R0, method, ystat = .ystat(y)){
 #	y:	multinomial response matrix
 #	x:	design matrix
 	n <- dim(y)[1]
@@ -395,14 +503,12 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 	thresh <- -744
 	loglik <- numeric(maxIter)
 
-	b <-  array( data = rnorm((D-1)*p*K, mean = 0, sd = 0.1), dim = c(D-1, p, K) ) #array( data = 0, dim = c(D-1, p, K) )
-	theta <- array(data = NA, dim = c(n, D, K))
-
 	if(K == 1){
-		w <- t(t(rep(1,n)))
+		w <- matrix(1, n, 1)
+		b <- array(data = rnorm((D-1)*p*K, mean = 0, sd = 0.1), dim = c(D-1, p, K))
 		mStep <- newton_raphson_mstep(y = y, X = x, b = b, w = w, maxNR = maxNR+5, R0 = R0, method = method, verbose = verbose, ystat = ystat)
 		b <- mStep$b
-		theta[,,1] <- mStep$theta
+		theta <- mStep$theta
 		loglik <- mixLoglikelihood_GLM(y, theta, pi = 1, ystat = ystat)$ll
 		if(verbose){
 		cat(paste0('     Log-likelihood: ', round(loglik,2)),'            ',' \n')
@@ -413,14 +519,14 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 		result[[3]] <- matrix(1,nrow = n, ncol = K)
 		result[[4]] <- loglik
 		names(result) <- c('weights', 'beta', 'posteriorProbabilities', 'logLikelihood')
-		#cat('\n')
 		return(result)
 	}
 
+#   K >= 2  goes from here
 #	INITIALIZATION
 	if( missing(w_start) ){
 		w_start <- matrix(runif(n*K), nrow = n, ncol = K)
-		w_start <- t(apply(w_start, 1, function(z)z/sum(z)))
+		w_start <- w_start / rowSums(w_start)
 		# this is for k-means scheme
 		#km <- kmeans(y, centers = K)
 		#for(k in 1:K){
@@ -431,8 +537,7 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 	}
 	w <- w_start
 #	MIX WEIGHTS
-	pr <- apply(w, 2, mean)
-	pr <- pr/sum(pr)
+	pr <- colMeans(w)
 #	REGRESSION COEFFICIENTS (EDW PREPEI NA EXW b=beta_start)
 	if(missing(b_start)){
 		b_start <- array(data=-0.2*runif((D-1)*p*K)+0.1,dim=c(D-1,p,K))		
@@ -450,37 +555,12 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 	}
 	criterion <- 10^8
 
-	while (criterion > emthreshold & i < maxIter) {
+	while (criterion > emthreshold && i < maxIter) {
 		i <- i + 1
 	#	EXPECTATION STEP
-		w <- matrix(data = 0, nrow = n, ncol = K, byrow = T)
-		for (j in 1:K) {
-		    w[, j] <- w[, j] + LL$log_weighted_density[,j]
-		}
-		if (K > 1) {
-	            #print(head(w))
-		    w[is.na(w)] <- thresh
-		    v1 <- which(apply(w, 1, max) < thresh)
-		    v3 <- 1:n
-		    len <- length(v1)
-		    if (len > 0) {
-			v2 <- apply(array(w[v1, ], dim = c(len, K)), 1, order)[K, ]
-			ddd <- cbind(v1, v2)
-			w[v1, ] <- 0
-			w[ddd] <- 1
-			v3 <- -v1
-		    }
-		    w[v3, ] <- exp(w[v3, ])
-		}
-		w <- w/rowSums(w)
-		#print(head(w))
-		sl <- length(w[w < epsilon])
-		bl <- length(w[w > 1 - epsilon])
-		w[w < epsilon] <- rep(epsilon, sl)
-		w[w > 1 - epsilon] <- rep(1 - epsilon, bl)
-		w <- w/rowSums(w)
+		w <- LL$weight
 	#	MIX WEIGHTS
-		pr <- apply(w, 2, mean)
+		pr <- colMeans(w)
 	#	REGRESSION  COEFFICIENTS
 		mStep <- newton_raphson_mstep(y = y, X = x, b = b, w = w, maxNR = maxNR, R0 = R0, method = method, verbose = verbose, ystat = ystat)
 		b <- mStep$b
@@ -488,19 +568,9 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 		LL <- mixLoglikelihood_GLM(y, theta, pr, ystat = ystat)
 		loglik[i] <- LL$ll
 		criterion <- abs((loglik[i - 1] - loglik[i])/loglik[i - 1])
-	#	if(loglik[i - 1] - loglik[i] > 0){
-	#		cat('[WARNING] Log-likelihood decreased. Quitting.','\n')
-	#		b <- b_start
-	#		theta <- theta_start
-	#		loglik[i] <- loglik[1]
-	#		criterion <- emthreshold - 1
-	#	}
-#		if((i %% 10) == 0){
-#			plot(loglik[1:i], xlab = 'iteration', ylab = 'Log-likelihood',type='l',col='blue')
 		if(verbose){
 			cat(paste0('     Iteration: ', i, ', Log-likelihood: ', round(loglik[i],2)),'            ',' \n')
 		}
-#		}
 	}
 	result <- vector('list',length=4)
 	result[[1]] <- pr
@@ -657,8 +727,7 @@ shakeEM_GLM <- function(y, x, K, equalModel, tsplit = 10, maxIter = 20, emthresh
 
 
 
-mix_mnm_logistic <- function(y, X, Kmax = 10, maxIter = 100, emthreshold = 1e-8, maxNR = 5, tsplit=8, msplit=5, split = TRUE, shake = TRUE, random = TRUE, criterion = 'ICL', plotting = FALSE, R0 = 0.1, method = 5, verbose = FALSE){
-	s <- rowSums(y)
+mix_mnm_logistic <- function(y, X, Kmax = 10, maxIter = 100, emthreshold = 1e-8, maxNR = 5, tsplit=8, msplit=5, split = TRUE, shake = TRUE, random = TRUE, criterion = 'ICL', plotting = FALSE, R0 = 0.1, method = 6, verbose = FALSE){
 	p <- dim(X)[2]
 	n <- dim(y)[1]
 	D <- dim(y)[2]
@@ -917,7 +986,7 @@ gibbs_mala_sampler <- function(y, X, tau = 0.00003, nu2,  K, mcmc_iter = 100, al
 #		random EM initialization
 		cat(paste0('    EM initialization...'))
 		mnm_em <- multinomial_logistic_EM(y = y, x = X, K = K, maxIter = em_iter, 
-			emthreshold = 1e-8, maxNR = 5, verbose = verbose, R0 = 0.1, method = 5)
+			emthreshold = 1e-8, maxNR = 5, verbose = verbose, R0 = 0.1, method = 6)
 		cat(paste0('    OK'), '\n')
 #		mnm_em <- splitEM_GLM(y=y, x=X, K = K,  
 #				tsplit = em_starts, maxIter = em_iter, emthreshold = 1e-8, 
@@ -955,10 +1024,11 @@ gibbs_mala_sampler <- function(y, X, tau = 0.00003, nu2,  K, mcmc_iter = 100, al
 		theta[ , D, k] <- -lastCol
 	}       
 	
-	llValues[1] <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr)$ll
+	LL <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr)
+	llValues[1] <- LL$ll
 	kValues[1] <- length(table(z))
 	zValues[1,] <- z
-	probs <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr)$log_weighted_density_k
+	probs <- LL$log_weighted_density_k
 	probs_log <- probs
 	probs <- array(t(apply(probs, 1, function(tmp) {return(exp(tmp - max(tmp)))})), dim = c(n, K))
 	completeLL[1] <- 0
@@ -1431,7 +1501,7 @@ simulate_multinomial_data <- function(K, p, D, n, size = 20, prob = 0.025, betaT
 		}
 	}
 	ll <- mixLoglikelihood_GLM(y = y, theta = log(theta), pi = pTrue)
-	postProb <- round((exp(ll$log_weighted_density_k)/rowSums(exp(ll$log_weighted_density_k))),2)
+	postProb <- round(ll$weight,2)
 	mProb <- apply(postProb,1,max)
 	zz <- apply(postProb,1,which.max)
 
@@ -1515,12 +1585,12 @@ multinomialLogitMix <- function(response,
 	if(splitSmallEM){
 		em_run <- mix_mnm_logistic(y = response, X = design_matrix, Kmax = Kmax, maxIter = em_parameters$maxIter, 
 			emthreshold = em_parameters$emthreshold, maxNR = em_parameters$maxNR, tsplit = em_parameters$tsplit,
-			msplit = em_parameters$msplit, split = TRUE, R0 = em_parameters$R0, method = 5, plotting = em_parameters$plotting, verbose = verbose)
+			msplit = em_parameters$msplit, split = TRUE, R0 = em_parameters$R0, method = 6, plotting = em_parameters$plotting, verbose = verbose)
 	}else{
 		if(method == "EM"){
 			em_run <- mix_mnm_logistic(y = response, X = design_matrix, Kmax = Kmax, maxIter = em_parameters$maxIter, 
 				emthreshold = em_parameters$emthreshold, maxNR = em_parameters$maxNR, tsplit = em_parameters$tsplit,
-				msplit = em_parameters$msplit, split = FALSE, R0 = em_parameters$R0, method = 5, plotting = em_parameters$plotting, verbose = verbose)
+				msplit = em_parameters$msplit, split = FALSE, R0 = em_parameters$R0, method = 6, plotting = em_parameters$plotting, verbose = verbose)
 		}else{
 		em_run = NA}
 	}
