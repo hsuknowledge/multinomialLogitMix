@@ -114,7 +114,8 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 5, ve
 					# compute modified Hessian
 					Ha <- SecondDerivative[,,k] - alpha * diag(J*p)
 					# N-R update
-					b_diff[] <- chol2inv(chol(-Ha)) %*% c(FirstDerivative[,,k])
+					invHa <- tryCatch(chol2inv(chol(-Ha)), error = function(e) -solve(Ha))
+					b_diff[] <- invHa %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff
 					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
 					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
@@ -219,7 +220,8 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 5, ve
 					# compute modified Hessian
 					Ha <- SecondDerivative[,,k] - alpha * diag(J*p)
 					# N-R update
-					b_diff[] <- chol2inv(chol(-Ha)) %*% c(FirstDerivative[,,k])
+					invHa <- tryCatch(chol2inv(chol(-Ha)), error = function(e) -solve(Ha))
+					b_diff[] <- invHa %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff
 					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
 					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
@@ -321,7 +323,9 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 5, ve
 			while (derivNormDiff < 0) {
 				for (k in 1:K) {
 					# N-R update
-					b_diff[] <- chol2inv(chol(-SecondDerivative[,,k])) %*% c(FirstDerivative[,,k])
+					invH <- tryCatch(chol2inv(chol(-SecondDerivative[,,k])),
+						error = function(e) -solve(SecondDerivative[,,k]))
+					b_diff[] <- invH %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff * stepSize
 					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
 					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
