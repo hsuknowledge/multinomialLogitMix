@@ -1,32 +1,3 @@
-# auto den xrisimopoieitai kapou
-expected_complete_LL <- function(y, X, b, w, pr){
-	n <- dim(w)[1]
-	p <- dim(b)[2]
-	K <- dim(b)[3]
-	D <- dim(b)[1]+1
-	
-	G <- array(data = NA, dim = c(n, D - 1, K))
-	s <- rowSums(y)
-	sum1 <- matrix(0, nrow = n, ncol=D)
-	cll <- 0
-	for(k in 1:K){
-		for(d in 1:(D-1)){
-			G[,d,k] <- apply(X,1,function(x)t(b[d,,k]) %*% x)
-			sum1[,d+1] <- G[,d,k]
-		}
-		lastCol <- rowLogSumExps(sum1)
-		G[,,k] <- G[,,k] - lastCol
-		#                       G <- G/sum1
-		theta[ , 1:(D-1), k] <- G[,,k]
-		theta[ , D, k] <- -lastCol
-		cll <- cll + w[,k] * ( log(pr[k]) + rowSums(y * theta[,,k]) )
-
-	}       
-	cll <- sum(cll)
-
-	return(cll)
-}
-
 .ystat <- function(y) {
 	s <- rowSums(y)
 	data.frame(s = s, mn = lgamma(s + 1) - rowSums(lgamma(y + 1)))
@@ -36,10 +7,17 @@ expected_complete_LL <- function(y, X, b, w, pr){
 	lambda <- suppressWarnings(RSpectra::eigs_sym(symmat, 2, "LA", lower = FALSE,
 		opts = list(ncv = 200, maxitr = 2, tol = 10, retvec = FALSE)))
 	if (length(lambda$values) == 0) {
-		max(eigen(symmat, only.values = TRUE)$values)
+		if (verbose) message("fast eigenvalue failed, calculating the full spectrum")
+		max(eigen(Matrix::forceSymmetric(symmat), only.values = TRUE)$values)
 	} else {
 		max(lambda$values)
 	}
+}
+
+.try_solve <- function(mat) {
+	tryCatch(chol2inv(chol(mat)), error = function(e) {
+		tryCatch(solve(Matrix::forceSymmetric(mat)), error = function(e) 0)
+	})
 }
 
 newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, verbose = FALSE, ystat = .ystat(y)){
@@ -73,14 +51,14 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		nr_iterations <- 0
 
 		pr <- colMeans(w)
-		# initial state
+		# constant part of sum(cll[1:n, 1:K]), where originally
+		# cll[,k] <- w[,k] * (log(pr[k]) + ystat$mn) + w[,k] * rowSums(y * logtheta[,,k])
+		# => sum(cll_const) = colSums(w) * log(pr) + rowSums(w) * ystat$mn
+		#               where colSums(w) = n * pr,   rowSums(w) = rep(1, n)
 		cllConst <- n * sum(pr * log(pr)) + sum(ystat$mn)
-		cll <- numeric(K)
-		for(k in 1:K){
-			theta[,,k] <- cbind(tcrossprod(X, b[,,k]), 0)
-			theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
-			cll[k] <- sum(w[,k] * rowSums(y * theta[,,k]))
-		}
+		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
+		# expected complete LL, the variable part, per cluster
+		cll <- colSums(w * apply(c(y) * logtheta, 3, rowSums))
 		llValues[1] <- sum(cll) + cllConst
 		if(verbose){print(llValues[1])}
 		R <- rep(R0, K)
@@ -108,15 +86,34 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 							crossprod(nocturnus, G) - diag(colSums(nocturnus))
 					}
 				}
-				lambda.1 <- .find_max_eigenvalue(SecondDerivative)
+				lambda.1 <- .find_max_eigenvalue(SecondDerivative, verbose = verbose)
 				norm.SS <- sqrt(sum(FirstDerivative^2))
-				z[k] <- -1
-				while (z[k] < 0) {
+				R_suggest <- -lambda.1 / norm.SS
+				# adjust R based on last z ratio
+				if (abs(z[k] - 1) < 0.3 && R[k] / 2 > R_suggest) R[k] <- R[k] / 2
+				if (z[k] > 2) R[k] <- R[k] * 2
+				# initialize R to always use ridge-stabilized version
+				if (nr_iterations == 1 && R[k] < R_suggest) {
+					R[k] <- R[k] * 2^ceiling(log2(R_suggest / R[k]))
+				}
+				llDIFF[k] <- -1
+				while (llDIFF[k] < 0) {
 					alpha <- max(0, lambda.1 + R[k] * norm.SS)
 					# compute modified Hessian
 					Ha <- SecondDerivative - alpha * diag(J*p)
 					# N-R update
-					invHa <- tryCatch(chol2inv(chol(-Ha)), error = function(e) -solve(Ha))
+					invHa <- .try_solve(-Ha)
+					if (length(invHa) == 1) { # rank-deficient system
+						if (alpha == 0) {
+							R[k] <- R[k] * max(2, 2^ceiling(log2(R_suggest / R[k])))
+							next # retry the ridge version
+						} else {
+							if (verbose) message("Ridge-stabilized Hessian is singular, k=", k)
+							z[k] <- NaN
+							llDIFF[k] <- 0 # stop stepping
+							break
+						}
+					}
 					b_diff[] <- invHa %*% c(FirstDerivative)
 					b_next[,,k] <- b[,,k] + b_diff
 					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
@@ -126,7 +123,14 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					# quadratic approximation of the log-likelihood change
 					delta.ll.LQA <- sum((FirstDerivative + b_diff * alpha) * b_diff) / 2
 					z[k] <- llDIFF[k] / delta.ll.LQA
-					if (z[k] < 0) R[k] <- R[k] * 2
+					if (llDIFF[k] < 0) {
+						if (alpha == 0) { # happens when ridge correction is off, jump to enable
+							R[k] <- R[k] * max(2, 2^ceiling(log2(R_suggest / R[k])))
+						} else {
+							if (verbose) message("llDIFF < 0 when alpha > 0, k=", k, ", R[k]=", R[k])
+							R[k] <- R[k] * 2
+						}
+					}
 				}
 			}
 			b <- b_next
@@ -135,15 +139,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 				', R = ', gsub("NA", "-", paste(R, collapse = ":")),
 				', llDIFF = ', gsub("NA", "-", paste(replace(round(llDIFF,2), is.na(R), NA), collapse = ":")),
 				', z = ', gsub("NA", "-", paste(round(z,3), collapse = ":"))), '\n')}
-			# adjust R
-			for (k in 1:K) {
-				if (is.na(z[k])) next
-				if (abs(z[k] - 1) < 0.3) {
-					R[k] <- R[k] * 0.5
-				} else if (z[k] > 2) {
-					R[k] <- R[k] * 2
-				}
-			}
 		}
 		result <- vector('list', length=3)
 		result[[1]] <- b
@@ -212,7 +207,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 							crossprod(nocturnus, G) - diag(colSums(nocturnus))
 					}
 				}
-				lambda1[k] <- .find_max_eigenvalue(SecondDerivative[,,k])
+				lambda1[k] <- .find_max_eigenvalue(SecondDerivative[,,k], verbose = verbose)
 				norm.SS[k] <- sqrt(sum(FirstDerivative[,,k]^2))
 			}
 			b_next <- b
@@ -225,7 +220,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					# compute modified Hessian
 					Ha <- SecondDerivative[,,k] - alpha * diag(J*p)
 					# N-R update
-					b_diff[] <- chol2inv(chol(-Ha)) %*% c(FirstDerivative[,,k])
+					b_diff[] <- .try_solve(-Ha) %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff
 					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
 					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
@@ -236,6 +231,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 				}
 				llDIFF <- cll - logLikelihoodOld
 				z <- llDIFF / delta.ll.LQA
+				if (is.nan(z[k])) break # NaN when Hessian is rank-deficient and don't step
 				if (z < 0) R <- R * 2
 			}
 			b <- b_next
@@ -319,7 +315,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 							crossprod(nocturnus, G[,,k]) - diag(colSums(nocturnus))
 					}
 				}
-				lambda1[k] <- .find_max_eigenvalue(SecondDerivative[,,k])
+				lambda1[k] <- .find_max_eigenvalue(SecondDerivative[,,k], verbose = verbose)
 				norm.SS[k] <- sqrt(sum(FirstDerivative[,,k]^2))
 			}
 			b_next <- b
@@ -331,7 +327,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					# compute modified Hessian
 					Ha <- SecondDerivative[,,k] - alpha * diag(J*p)
 					# N-R update
-					b_diff[] <- chol2inv(chol(-Ha)) %*% c(FirstDerivative[,,k])
+					b_diff[] <- .try_solve(-Ha) %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff
 					G[,,k] <- tcrossprod(X, b_next[,,k])
 					lastCol <- rowLogSumExps(cbind(0, G[,,k]))
@@ -344,6 +340,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 				logLikelihoodNew <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr, ystat = ystat)$ll
 				llDIFF <- logLikelihoodNew - logLikelihoodOld
 				z <- llDIFF / delta.ll.LQA
+				if (is.nan(z[k])) break # NaN when Hessian is rank-deficient and don't step
 				if (z < 0) {
 					if (method == 3) break
 					R <- R * 2
@@ -434,7 +431,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 			while (derivNormDiff < 0) {
 				for (k in 1:K) {
 					# N-R update
-					b_diff[] <- chol2inv(chol(-SecondDerivative[,,k])) %*% c(FirstDerivative[,,k])
+					b_diff[] <- .try_solve(-SecondDerivative[,,k]) %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff * stepSize
 					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
 					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
