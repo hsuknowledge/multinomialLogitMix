@@ -3,6 +3,11 @@
 	data.frame(s = s, mn = lgamma(s + 1) - rowSums(lgamma(y + 1)))
 }
 
+.logtheta <- function(b_slice, X) {
+	numerator <- cbind(tcrossprod(X, b_slice), 0)
+	numerator - rowLogSumExps(numerator)
+}
+
 .find_max_eigenvalue <- function(symmat, verbose = FALSE) {
 	lambda <- suppressWarnings(RSpectra::eigs_sym(symmat, 2, "LA", lower = FALSE,
 		opts = list(ncv = 200, maxitr = 2, tol = 10, retvec = FALSE)))
@@ -38,7 +43,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 	#
 	#---------------------------------------------------------------------------
 	#	b:	updated values of b
-	#	theta:	corresponding multinomial prob per subject (n x D x K array)
+	#	logtheta:	corresponding multinomial prob per subject (n x D x K array)
 	#---------------------------------------------------------------------------
 		n <- dim(w)[1]
 		p <- dim(b)[2]
@@ -46,7 +51,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		D <- dim(b)[1]+1
 		J <- dim(b)[1]
 		SecondDerivative <- matrix(data = NA, J*p, J*p)
-		theta <- array(data = NA, dim = c(n, D, K))
 		llValues <- numeric(maxNR+1)
 		nr_iterations <- 0
 
@@ -57,7 +61,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		#               where colSums(w) = n * pr,   rowSums(w) = rep(1, n)
 		cllConst <- n * sum(pr * log(pr)) + sum(ystat$mn)
 		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
-		# expected complete LL, the variable part, per cluster
 		cll <- colSums(w * apply(c(y) * logtheta, 3, rowSums))
 		llValues[1] <- sum(cll) + cllConst
 		if(verbose){print(llValues[1])}
@@ -76,7 +79,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					llDIFF[k] <- 0
 					next
 				}
-				G <- exp(theta[, 1:J, k])
+				G <- exp(logtheta[, 1:J, k])
 				wX <- w[,k] * ystat$s * X
 				FirstDerivative <- crossprod(y[,-D], X * w[,k]) - crossprod(G, wX)
 				for (r in 1:p) {
@@ -116,9 +119,8 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					}
 					b_diff[] <- invHa %*% c(FirstDerivative)
 					b_next[,,k] <- b[,,k] + b_diff
-					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
-					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
-					cll[k] <- sum(w[,k] * rowSums(y * theta[,,k]))
+					logtheta[,,k] <- .logtheta(b_next[,,k], X)
+					cll[k] <- sum(w[,k] * rowSums(y * logtheta[,,k]))
 					llDIFF[k] <- cll[k] - cll_old[k]
 					# quadratic approximation of the log-likelihood change
 					delta.ll.LQA <- sum((FirstDerivative + b_diff * alpha) * b_diff) / 2
@@ -142,9 +144,9 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		}
 		result <- vector('list', length=3)
 		result[[1]] <- b
-		result[[2]] <- theta
+		result[[2]] <- logtheta
 		result[[3]] <- llValues[1:(nr_iterations+1)]
-		names(result) <- c('b','theta','ll')
+		names(result) <- c('b','logtheta','ll')
 		return(result)
 
 	} else if(method == 5){
@@ -163,29 +165,24 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 	#
 	#---------------------------------------------------------------------------
 	#	b:	updated values of b
-	#	theta:	corresponding multinomial prob per subject (n x D x K array)
+	#	logtheta:	corresponding multinomial prob per subject (n x D x K array)
 	#---------------------------------------------------------------------------
 		n <- dim(w)[1]
 		p <- dim(b)[2]
 		K <- dim(b)[3]
 		D <- dim(b)[1]+1
 		J <- dim(b)[1]
-		FD_const <- array(data = NA, dim = c(J, p, K))
 		FirstDerivative <- array(data = NA, dim = c(J, p, K))
 		SecondDerivative <- array(data = NA, dim = c(J*p, J*p, K))
-		theta <- array(data = NA, dim = c(n, D, K))
 		llValues <- numeric(maxNR+1)
 		nr_iterations <- 0
 
 		pr <- colMeans(w)
 		# initial state
-		cll <- cllConst <- n * sum(pr * log(pr)) + sum(ystat$mn)
-		for(k in 1:K){
-			theta[,,k] <- cbind(tcrossprod(X, b[,,k]), 0)
-			theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
-			cll <- cll + sum(w[,k] * rowSums(y * theta[,,k]))
-			FD_const[,,k] <- crossprod(y[,-D], X * w[,k])
-		}	
+		cllConst <- n * sum(pr * log(pr)) + sum(ystat$mn)
+		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
+		FD_const <- apply(w, 2, function(w_k) crossprod(y[,-D], X * w_k))
+		cll <- sum(w * apply(c(y) * logtheta, 3, rowSums)) + cllConst
 		logLikelihoodOld <- llValues[1] <- cll
 		if(verbose){print(logLikelihoodOld)}
 		R <- R0
@@ -197,7 +194,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 			nr_iterations <- nr_iterations + 1
 			z <- -1
 			for (k in 1:K) {
-				G <- exp(theta[, 1:J, k])
+				G <- exp(logtheta[, 1:J, k])
 				wX <- w[,k] * ystat$s * X
 				FirstDerivative[,,k] <- FD_const[,,k] - crossprod(G, wX)
 				for (r in 1:p) {
@@ -222,9 +219,8 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					# N-R update
 					b_diff[] <- .try_solve(-Ha) %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff
-					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
-					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
-					cll <- cll + sum(w[,k] * rowSums(y * theta[,,k]))
+					logtheta[,,k] <- .logtheta(b_next[,,k], X)
+					cll <- cll + sum(w[,k] * rowSums(y * logtheta[,,k]))
 					# quadratic approximation of the log-likelihood change
 					delta.ll.LQA <- delta.ll.LQA +
 						sum((FirstDerivative[,,k] + b_diff * alpha) * b_diff) / 2
@@ -249,9 +245,9 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		
 		result <- vector('list', length=3)
 		result[[1]] <- b
-		result[[2]] <- theta
+		result[[2]] <- logtheta
 		result[[3]] <- llValues[1:(nr_iterations+1)]
-		names(result) <- c('b','theta','ll')
+		names(result) <- c('b','logtheta','ll')
 		return(result)
 
 	}else if(method %in% 3:4){
@@ -270,30 +266,23 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 	#
 	#---------------------------------------------------------------------------
 	#	b:	updated values of b
-	#	theta:	corresponding multinomial prob per subject (n x D x K array)
+	#	logtheta:	corresponding multinomial prob per subject (n x D x K array)
 	#---------------------------------------------------------------------------
 		n <- dim(w)[1]
 		p <- dim(b)[2]
 		K <- dim(b)[3]
 		D <- dim(b)[1]+1
 		J <- dim(b)[1]
-		FD_const <- array(data = NA, dim = c(J, p, K))
 		FirstDerivative <- array(data = NA, dim = c(J, p, K))
 		SecondDerivative <- array(data = NA, dim = c(J*p, J*p, K))
-		theta <- array(data = NA, dim = c(n, D, K))
 		llValues <- numeric(maxNR+1)
 		nr_iterations <- 0
 
 		pr <- colMeans(w)
 		# initial state
-		for(k in 1:K){
-			G[,,k] <- tcrossprod(X, b[,,k])
-			lastCol <- rowLogSumExps(cbind(0, G[,,k]))
-			G[,,k] <- G[,,k] - lastCol
-			theta[,,k] <- cbind(G[,,k], -lastCol)
-			FD_const[,,k] <- crossprod(y[,-D], X * w[,k])
-		}	
-		logLikelihoodOld <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr, ystat = ystat)$ll
+		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
+		FD_const <- apply(w, 2, function(w_k) crossprod(y[,-D], X * w_k))
+		logLikelihoodOld <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)$ll
 		llValues[1] <- logLikelihoodOld
 		if(verbose){print(logLikelihoodOld)}
 		R <- R0
@@ -305,7 +294,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 			nr_iterations	<- nr_iterations + 1
 			z <- -1
 			for(k in 1:K){
-				G <- exp(theta[, 1:J, k])
+				G <- exp(logtheta[, 1:J, k])
 				wX <- w[,k] * ystat$s * X
 				FirstDerivative[,,k] <- FD_const[,,k] - crossprod(G, wX)
 				for(r in 1:p){
@@ -329,15 +318,12 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					# N-R update
 					b_diff[] <- .try_solve(-Ha) %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff
-					G[,,k] <- tcrossprod(X, b_next[,,k])
-					lastCol <- rowLogSumExps(cbind(0, G[,,k]))
-					G[,,k] <- G[,,k] - lastCol
-					theta[,,k] <- cbind(G[,,k], -lastCol)
+					logtheta[,,k] <- .logtheta(b_next[,,k], X)
 					# quadratic approximation of the log-likelihood change
 					delta.ll.LQA <- delta.ll.LQA +
 						sum((FirstDerivative[,,k] + b_diff * alpha) * b_diff) / 2
 				}
-				logLikelihoodNew <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr, ystat = ystat)$ll
+				logLikelihoodNew <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)$ll
 				llDIFF <- logLikelihoodNew - logLikelihoodOld
 				z <- llDIFF / delta.ll.LQA
 				if (is.nan(z[k])) break # NaN when Hessian is rank-deficient and don't step
@@ -362,9 +348,9 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		
 		result <- vector('list', length=3)
 		result[[1]] <- b
-		result[[2]] <- theta
+		result[[2]] <- logtheta
 		result[[3]] <- llValues
-		names(result) <- c('b','theta','ll')
+		names(result) <- c('b','logtheta','ll')
 		return(result)
 
 	}else if(method %in% 1:2){
@@ -383,17 +369,15 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 	#
 	#---------------------------------------------------------------------------
 	#	b:	updated values of b
-	#	theta:	corresponding multinomial prob per subject (n x D x K array)
+	#	logtheta:	corresponding multinomial prob per subject (n x D x K array)
 	#---------------------------------------------------------------------------
 		n <- dim(w)[1]
 		p <- dim(b)[2]
 		K <- dim(b)[3]
 		D <- dim(b)[1]+1
 		J <- dim(b)[1]
-		FD_const <- array(data = NA, dim = c(J, p, K))
 		FirstDerivative <- array(data = NA, dim = c(J, p, K))
 		SecondDerivative <- array(data = NA, dim = c(J*p, J*p, K))
-		theta <- array(data = NA, dim = c(n, D, K))
 		llValues <- numeric(maxNR+1)
 		nr_iterations <- 0
 
@@ -401,13 +385,10 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		
 		# initial state
 		stepSize <- 1
-		for(k in 1:K){
-			theta[,,k] <- cbind(tcrossprod(X, b[,,k]), 0)
-			theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
-			FD_const[,,k] <- crossprod(y[,-D], X * w[,k])
-		}
+		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
+		FD_const <- apply(w, 2, function(w_k) crossprod(y[,-D], X * w_k))
 
-		logLikelihoodOld <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr, ystat = ystat)$ll
+		logLikelihoodOld <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)$ll
 		llValues[1] <- logLikelihoodOld
 		if(verbose){print(logLikelihoodOld)}
 
@@ -417,7 +398,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		while(nr_iterations < maxNR && abs(derivNormDiff) < 1e-3){
 			nr_iterations <- nr_iterations + 1
 			for(k in 1:K){
-				G <- exp(theta[, 1:J, k])
+				G <- exp(logtheta[, 1:J, k])
 				wX <- w[,k] * ystat$s * X
 				FirstDerivative[,,k] <- FD_const[,,k] - crossprod(G, wX)
 				for(r in 1:p){
@@ -433,10 +414,9 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					# N-R update
 					b_diff[] <- .try_solve(-SecondDerivative[,,k]) %*% c(FirstDerivative[,,k])
 					b_next[,,k] <- b[,,k] + b_diff * stepSize
-					theta[,,k] <- cbind(tcrossprod(X, b_next[,,k]), 0)
-					theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
+					logtheta[,,k] <- .logtheta(b_next[,,k], X)
 				}
-				logLikelihoodNew <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr, ystat = ystat)$ll
+				logLikelihoodNew <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)$ll
 				derivNormDiff <- logLikelihoodNew - logLikelihoodOld
 				if (derivNormDiff < 0) {
 					if (method == 1) {
@@ -459,9 +439,9 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		
 		result <- vector('list', length=3)
 		result[[1]] <- b
-		result[[2]] <- theta
+		result[[2]] <- logtheta
 		result[[3]] <- llValues[1:(nr_iterations+1)]
-		names(result) <- c('b','theta','ll')
+		names(result) <- c('b','logtheta','ll')
 		return(result)
 
 	}
@@ -472,22 +452,12 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 
 
 
-mixLoglikelihood_GLM <- function (y, theta, pi, ystat = .ystat(y)){
-	# theta is in log-scale!
-#    if (is.matrix(y) == FALSE & is.data.frame(y) == FALSE) 
-#        stop(paste(sQuote("y"), "must be a matrix"))
-#    if (min(y) < 0 | sum(round(y)) != sum(y)) 
-#        stop(paste(sQuote("y"), "must be a matrix made up of nonnegative counts"))
-#    if (length(mean) != length(pi)) 
-#        stop(paste(sQuote("mean"), "must be a list of the same length as", 
-#            sQuote("pi")))
-    y <- as.matrix(y)
-    ef <- outer(ystat$mn, log(pi), "+")
-    for (k in seq_along(pi)) {
-        ef[, k] <- ef[, k] + rowSums(y * theta[,,k])
-    }
-		ll <- rowLogSumExps(ef)
-    list(ll = sum(ll), weight = exp(ef - ll), log_weighted_density_k = ef)
+mixLoglikelihood_GLM <- function (y, logtheta, pi, ystat = .ystat(y)) {
+	yg <- apply(c(y) * logtheta, 3, rowSums)
+	ef <- sweep(yg, 2, pi, "+") # + ystat$mn, moved outside
+	ef.sum <- rowLogSumExps(ef)
+	list(ll = sum(ef.sum + ystat$mn), posterior = exp(ef - ef.sum),
+		log_weighted_density_k = ef + ystat$mn)
 }
 
 
@@ -497,8 +467,6 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 	n <- dim(y)[1]
 	D <- dim(y)[2]
 	p <- dim(x)[2]
-	epsilon <- 1e-10
-	thresh <- -744
 	loglik <- numeric(maxIter)
 
 	if(K == 1){
@@ -506,8 +474,7 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 		b <- array(data = rnorm((D-1)*p*K, mean = 0, sd = 0.1), dim = c(D-1, p, K))
 		mStep <- newton_raphson_mstep(y = y, X = x, b = b, w = w, maxNR = maxNR+5, R0 = R0, method = method, verbose = verbose, ystat = ystat)
 		b <- mStep$b
-		theta <- mStep$theta
-		loglik <- mixLoglikelihood_GLM(y, theta, pi = 1, ystat = ystat)$ll
+		loglik <- mixLoglikelihood_GLM(y, mStep$logtheta, pi = 1, ystat = ystat)$ll
 		if(verbose){
 		cat(paste0('     Log-likelihood: ', round(loglik,2)),'            ',' \n')
 		}
@@ -544,9 +511,8 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 	mStep <- newton_raphson_mstep(y = y, X = x, b = b, w = w, maxNR = maxNR, R0 = R0, method = method, verbose = verbose, ystat = ystat)
 
 	b <- mStep$b
-	theta <- theta_start <- mStep$theta
 	i <- 1
-	LL <- mixLoglikelihood_GLM(y, theta, pr, ystat = ystat)
+	LL <- mixLoglikelihood_GLM(y, mStep$logtheta, pr, ystat = ystat)
 	loglik[i] <- LL$ll
 	if(verbose){
 		cat(paste0('     Log-likelihood at starting value: ', round(loglik[i],2)), '\n')
@@ -556,14 +522,13 @@ multinomial_logistic_EM <- function(y, x, K, w_start, b_start, maxIter = 1000, e
 	while (criterion > emthreshold && i < maxIter) {
 		i <- i + 1
 	#	EXPECTATION STEP
-		w <- LL$weight
+		w <- LL$posterior
 	#	MIX WEIGHTS
 		pr <- colMeans(w)
 	#	REGRESSION  COEFFICIENTS
 		mStep <- newton_raphson_mstep(y = y, X = x, b = b, w = w, maxNR = maxNR, R0 = R0, method = method, verbose = verbose, ystat = ystat)
 		b <- mStep$b
-		theta <- mStep$theta
-		LL <- mixLoglikelihood_GLM(y, theta, pr, ystat = ystat)
+		LL <- mixLoglikelihood_GLM(y, mStep$logtheta, pr, ystat = ystat)
 		loglik[i] <- LL$ll
 		criterion <- abs((loglik[i - 1] - loglik[i])/loglik[i - 1])
 		if(verbose){
@@ -588,12 +553,7 @@ splitEM_GLM <- function(y, x, K, smallerModel = NULL, tsplit = 10, maxIter = 20,
 	n <- dim(y)[1]
 	D <- dim(y)[2]
 	p <- dim(x)[2]
-	pr <- numeric(K)
 	b <- array( data = 0, dim = c(D-1, p, K) )
-	theta <- array(data = NA, dim = c(n, D, K))
-	epsilon <- 1e-10
-	thresh <- -744
-	loglik <- numeric(maxIter)
 #	if(is.null(smallerModel)){
 #		smallerModel = 0
 #	}
@@ -657,12 +617,7 @@ shakeEM_GLM <- function(y, x, K, equalModel, tsplit = 10, maxIter = 20, emthresh
 	n <- dim(y)[1]
 	D <- dim(y)[2]
 	p <- dim(x)[2]
-	pr <- numeric(K)
 	b <- array( data = 0, dim = c(D-1, p, K) )
-	theta <- array(data = NA, dim = c(n, D, K))
-	epsilon <- 1e-10
-	thresh <- -744
-	loglik <- numeric(maxIter)
 	if(split){
 		previousclust <- apply(equalModel$posteriorProbabilities, 1, which.max)
 		clust <- previousclust
@@ -896,15 +851,13 @@ mala_proposal <- function(y, X, b, z, tau, nu2){
         D <- dim(b)[1]+1
         s <- rowSums(y)
         grad <- grad_prop <- array(data = 0, dim = c(D-1, p, K))
-        theta <- theta_prop <- array(data = 0, dim = c(n, D, K))
 
 	ll <- 0 # skip the same multinomial constant & mixing props in cll & cll_prop
+	logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
 	for(k in 1:K){
 		i <- which(z == k) # w[i, k] = ifelse(z[i] == k, 1, 0)
-		theta[,,k] <- cbind(tcrossprod(X, b[,,k]), 0)
-		theta[,,k] <- theta[,,k] - rowLogSumExps(theta[,,k])
-		ll <- ll + sum(y[i,] * theta[i,,k])
-		G <- exp(theta[i, 1:(D-1), k])
+		ll <- ll + sum(y[i,] * logtheta[i,,k])
+		G <- exp(logtheta[i, 1:(D-1), k])
 		grad[i,,k] <- crossprod(y[i,-D], X[i,]) - crossprod(G, X[i,] * s[i])
 	}
 	grad <- grad - b / nu2
@@ -913,12 +866,11 @@ mala_proposal <- function(y, X, b, z, tau, nu2){
 	b_prop[] <- c(b_prop) + sqrt(prop_var) * rnorm((D-1) * p * K)
 
 	ll_prop <- 0
+	logtheta_prop <- array(apply(b_prop, 3, .logtheta, X), dim = c(n, D, K))
 	for(k in 1:K){
 		i <- which(z == k)
-		theta_prop[,,k] <- cbind(tcrossprod(X, b_prop[,,k]), 0)
-		theta_prop[,,k] <- theta_prop[,,k] - rowLogSumExps(theta_prop[,,k])
-		ll_prop <- ll_prop + sum(y[i,] * theta_prop[i,,k])
-		G <- exp(theta[i, 1:(D-1), k])
+		ll_prop <- ll_prop + sum(y[i,] * logtheta_prop[i,,k])
+		G <- exp(logtheta_prop[i, 1:(D-1), k])
 		grad_prop[i,,k] <- crossprod(y[i,-D], X[i,]) - crossprod(G, X[i,] * s[i])
 	}
 	grad_prop <- grad_prop - b_prop / nu2
@@ -933,33 +885,28 @@ mala_proposal <- function(y, X, b, z, tau, nu2){
 
 	acceptance = 0
 	if(log(runif(1)) < lar){
-		theta = theta_prop
+		logtheta = logtheta_prop
 		b = b_prop
 		acceptance = 1
 	}
 
 	results <- vector("list", 4)
-	results[[1]] <- theta
+	results[[1]] <- logtheta
 	results[[2]] <- b
 	results[[3]] <- acceptance
 	results[[4]] <- grad
 
-	names(results) <- c('theta', 'b', 'acceptance', 'gradient')
+	names(results) <- c('logtheta', 'b', 'acceptance', 'gradient')
 	return(results)
 }
 
 
 
-gibbs_mala_sampler <- function(y, X, tau = 0.00003, nu2,  K, mcmc_iter = 100, alpha_prior=NULL, start_values = 'EM', em_iter = 10, thin = 10, verbose = FALSE, checkAR = NULL, probsSave = FALSE, ar_low = 0.4, ar_up = 0.6){
+gibbs_mala_sampler <- function(y, X, tau = 0.00003, nu2,  K, mcmc_iter = 100, alpha_prior=NULL, start_values = 'EM', em_iter = 10, thin = 10, verbose = FALSE, checkAR = NULL, probsSave = FALSE, ar_low = 0.4, ar_up = 0.6, ystat = .ystat(y)){
 	n <- dim(y)[1]
 	D <- dim(y)[2]
 	p <- dim(X)[2]
 	b <-  array( data = rnorm((D-1)*p*K, mean = 0, sd = 0.1), dim = c(D-1, p, K) ) #array( data = 0, dim = c(D-1, p, K) )
-	theta <- array(data = NA, dim = c(n, D, K))
-	s <- rowSums(y)
-	log_multinom_coefficient <-  lgamma(s+1) - rowSums(lgamma(y + 1))
-	G <- array(data = 0, dim = c(n, D - 1, K))
-	sum1 <- matrix(0, nrow = n, ncol = D)
 	cluster_size <- numeric(K)
 	nSaved <- floor(mcmc_iter/thin)
 	kValues <- numeric(nSaved)
@@ -1010,32 +957,20 @@ gibbs_mala_sampler <- function(y, X, tau = 0.00003, nu2,  K, mcmc_iter = 100, al
 	}
 
 
-	for(k in 1:K){
-		for(d in 1:(D-1)){
-		        G[,d,k] <- apply(X,1,function(x)t(b[d,,k]) %*% x)
-		        sum1[,d+1] <- G[,d,k]
-		}
-		lastCol <- rowLogSumExps(sum1)
-		G[,,k] <- G[,,k] - lastCol
-	#                       G <- G/sum1
-		theta[ , 1:(D-1), k] <- G[,,k]
-		theta[ , D, k] <- -lastCol
-	}       
+	logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
 	
-	LL <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr)
+	LL <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)
 	llValues[1] <- LL$ll
 	kValues[1] <- length(table(z))
 	zValues[1,] <- z
-	probs <- LL$log_weighted_density_k
-	probs_log <- probs
-	probs <- array(t(apply(probs, 1, function(tmp) {return(exp(tmp - max(tmp)))})), dim = c(n, K))
+	probs <- LL$posterior
 	completeLL[1] <- 0
 	for (k in 1:K) {
 	    index <- which(z == k)
-	    completeLL[1] <- completeLL[1] + sum(probs_log[index,k])
+	    completeLL[1] <- completeLL[1] + sum(ll$log_weighted_density_k[index,k])
 	}
 	if(probsSave){
-		class_probs[1,,] <- probs 
+		class_probs[1,,] <- probs
 	}
 #------------
 	min_weight <- 1e-300
@@ -1043,29 +978,16 @@ gibbs_mala_sampler <- function(y, X, tau = 0.00003, nu2,  K, mcmc_iter = 100, al
 
 		metropolis_step <- mala_proposal(y = y, X = X, b = b, z = z, tau = tau, nu2 = nu2)
 #		metropolis_step <- mala_proposal_cpp(y = y, X = X, b = b, z = z, tau = tau, pr = pr, nu2 = nu2)
-		theta <- metropolis_step$theta
+		logtheta <- metropolis_step$logtheta
 		if(metropolis_step$acceptance == 1){
 			b <- metropolis_step$b
 			mh_acceptance_rate <- mh_acceptance_rate + 1
 			window_accept <- window_accept + 1
 		}
 
-#		for(k in 1:K){
-#			for(d in 1:(D-1)){
-#				G[,d,k] <- apply(X,1,function(x)t(b[d,,k]) %*% x)
-#				sum1[,d+1] <- G[,d,k]
-#			}
-#			lastCol <- rowLogSumExps(sum1)
-#			G[,,k] <- G[,,k] - lastCol
-#			theta[ , 1:(D-1), k] <- G[,,k]
-#			theta[ , D, k] <- -lastCol
-#		}       
-
 	#	ta probs einai ta log p + log f_k
-		ll <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr)
-		probs <- ll$log_weighted_density_k
-		probs_log <- probs
-		probs <- array(t(apply(probs, 1, function(tmp) {return(exp(tmp - max(tmp)))})), dim = c(n, K))
+		ll <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)
+		probs <- ll$posterior
 
 		z <- apply(probs, 1, function(tmp) {
 				if (anyNA(tmp)) {
@@ -1092,18 +1014,15 @@ gibbs_mala_sampler <- function(y, X, tau = 0.00003, nu2,  K, mcmc_iter = 100, al
 			kValues[iter/thin] <- length(table(z))
 			zValues[iter/thin,] <- z
 
-			ll <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr)
-			probs <- ll$log_weighted_density_k
-			probs_log <- probs
-			probs <- array(t(apply(probs, 1, function(tmp) {return(exp(tmp - max(tmp)))})), dim = c(n, K))
+			ll <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)
+			probs <- ll$posterior
 			completeLL[iter/thin] <- 0
 			for (k in 1:K) {
 			    index <- which(z == k)
-			    completeLL[iter/thin] <- completeLL[iter/thin] + sum(probs_log[index,k])
+			    completeLL[iter/thin] <- completeLL[iter/thin] + sum(ll$log_weighted_density_k[index,k])
 			}
 
 			llValues[iter/thin] <- ll$ll
-			#llValues[iter/thin] <- mixLoglikelihood_GLM(y = y, theta = theta, pi = pr)$ll
 			prValues[iter/thin,] <- pr		
 			bValues[iter/thin,,,] <- b
 			if(probsSave){
@@ -1472,19 +1391,7 @@ simulate_multinomial_data <- function(K, p, D, n, size = 20, prob = 0.025, betaT
 	}
 
 	#	multinomial probabilities (per subject)
-	theta <- array(data = 0, dim = c(n, D, K))
-	for(i in 1:n){
-		for(k in 1:K){
-			denom <- 0
-			for(d in 1:(D-1)){
-				theta[i,d,k] <-  exp(sum(betaTrue[d,,k]*X[i,]))
-				denom <- denom + theta[i,d,k]
-			}
-			denom <- denom + 1
-			theta[i,1:(D-1),k] <- theta[i,1:(D-1),k]/denom
-			theta[i,D,k] <- 1/denom
-		}
-	}
+	logtheta <- array(apply(betaTrue, 3, .logtheta, X), dim = c(n, D, K))
 	#	data simulation
 	y <- matrix(data = NA, nrow = n, ncol = D)
 	zTrue <- numeric(n)
@@ -1495,11 +1402,11 @@ simulate_multinomial_data <- function(K, p, D, n, size = 20, prob = 0.025, betaT
 	for(k in 1:K){
 		ind <- which(zTrue == k)
 		for(i in ind){
-			y[i, ] <- rmultinom(1,s[i],theta[i,,k])
+			y[i, ] <- rmultinom(1,s[i],exp(logtheta[i,,k]))
 		}
 	}
-	ll <- mixLoglikelihood_GLM(y = y, theta = log(theta), pi = pTrue)
-	postProb <- round(ll$weight,2)
+	ll <- mixLoglikelihood_GLM(y, logtheta, pTrue)
+	postProb <- round(ll$posterior,2)
 	mProb <- apply(postProb,1,max)
 	zz <- apply(postProb,1,which.max)
 
