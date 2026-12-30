@@ -25,6 +25,11 @@
 	})
 }
 
+.rounding <- function(x) {
+	if (x > 1e6) return(paste0(round(x / 1e6, 1), "M"))
+	format(x, digits = 2)
+}
+
 newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, verbose = FALSE, ystat = .ystat(y)){
 
 		if(method == 6){
@@ -51,37 +56,27 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		D <- dim(b)[1]+1
 		J <- dim(b)[1]
 		SecondDerivative <- matrix(data = NA, J*p, J*p)
-		llValues <- numeric(maxNR+1)
-		nr_iterations <- 0
+		logtheta_out <- array(data = NA, dim = c(n, D, K))
 
 		pr <- colMeans(w)
 		# constant part of sum(cll[1:n, 1:K]), where originally
 		# cll[,k] <- w[,k] * (log(pr[k]) + ystat$mn) + w[,k] * rowSums(y * logtheta[,,k])
 		# => sum(cll_const) = colSums(w) * log(pr) + rowSums(w) * ystat$mn
 		#               where colSums(w) = n * pr,   rowSums(w) = rep(1, n)
-		cllConst <- n * sum(pr * log(pr)) + sum(ystat$mn)
-		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
-		cll <- colSums(w * apply(c(y) * logtheta, 3, rowSums))
-		llValues[1] <- sum(cll) + cllConst
-		if(verbose){print(llValues[1])}
-		R <- rep(R0, K)
-		llDIFF <- rep(100, K)
+		# cllConst <- n * sum(pr * log(pr)) + sum(ystat$mn)
+		if (verbose) cat("  M-step,", paste(round(pr, 3), collapse = ":"), "mixing\n")
 		b_diff <- b[,,1]
-		b_next <- b
-		z <- rep(0, K)
-		while (nr_iterations < maxNR && sum(llDIFF) > 0.1) {
-			nr_iterations <- nr_iterations + 1
-			cll_old <- cll
-			for (k in 1:K) {
-				if (llDIFF[k] < 0.1) {
-					# one cluster has converged
-					z[k] <- R[k] <- NA
-					llDIFF[k] <- 0
-					next
-				}
-				G <- exp(logtheta[, 1:J, k])
-				wX <- w[,k] * ystat$s * X
-				FirstDerivative <- crossprod(y[,-D], X * w[,k]) - crossprod(G, wX)
+		for (k in 1:K) {
+			logtheta <- .logtheta(b[,,k], X)
+			# expected complete LL, variable part
+			cllk_old <- sum(w[,k] * rowSums(y * logtheta))
+			FD_const <- crossprod(y[,-D], X * w[,k])
+			wX <- w[,k] * ystat$s * X
+			iter <- 1
+			if (verbose) cat(paste0("k", k, ": "))
+			while (iter <= maxNR) {
+				G <- exp(logtheta[, 1:J])
+				FirstDerivative <- FD_const - crossprod(G, wX)
 				for (r in 1:p) {
 					for (h in r:p) {
 						nocturnus <- wX[,r] * X[,h] * G
@@ -92,61 +87,56 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 				lambda.1 <- .find_max_eigenvalue(SecondDerivative, verbose = verbose)
 				norm.SS <- sqrt(sum(FirstDerivative^2))
 				R_suggest <- -lambda.1 / norm.SS
-				# adjust R based on last z ratio
-				if (abs(z[k] - 1) < 0.3 && R[k] / 2 > R_suggest) R[k] <- R[k] / 2
-				if (z[k] > 2) R[k] <- R[k] * 2
-				# initialize R to always use ridge-stabilized version
-				if (nr_iterations == 1 && R[k] < R_suggest) {
-					R[k] <- R[k] * 2^ceiling(log2(R_suggest / R[k]))
+				if (iter == 1) {
+					R <- R0 * max(1, 2^ceiling(log2(R_suggest / R0)))
+					if (verbose) cat(paste0("R", R, ", ΔlogLik = "))
+				} else {
+					# adjust R based on last iter's z ratio
+					if (abs(z - 1) < 0.3 && R / 2 > R_suggest) R <- R / 2
+					if (z > 2) R <- R * 2
 				}
-				llDIFF[k] <- -1
-				while (llDIFF[k] < 0) {
-					alpha <- max(0, lambda.1 + R[k] * norm.SS)
+				llDIFF <- -100
+				while (llDIFF < 0) {
+					alpha <- max(0, lambda.1 + R * norm.SS)
 					# compute modified Hessian
-					Ha <- SecondDerivative - alpha * diag(J*p)
-					# N-R update
+					Ha <- SecondDerivative - alpha * diag(J * p)
 					invHa <- .try_solve(-Ha)
 					if (length(invHa) == 1) { # rank-deficient system
 						if (alpha == 0) {
-							R[k] <- R[k] * max(2, 2^ceiling(log2(R_suggest / R[k])))
+							R <- R * max(2, 2^ceiling(log2(R_suggest / R)))
 							next # retry the ridge version
 						} else {
-							if (verbose) message("Ridge-stabilized Hessian is singular, k=", k)
-							z[k] <- NaN
-							llDIFF[k] <- 0 # stop stepping
+							if (verbose) message("Ridge-stabilized Hessian is singular")
+							llDIFF <- 0 # stop stepping
 							break
 						}
 					}
 					b_diff[] <- invHa %*% c(FirstDerivative)
-					b_next[,,k] <- b[,,k] + b_diff
-					logtheta[,,k] <- .logtheta(b_next[,,k], X)
-					cll[k] <- sum(w[,k] * rowSums(y * logtheta[,,k]))
-					llDIFF[k] <- cll[k] - cll_old[k]
+					b_next <- b[,,k] + b_diff
+					logtheta <- .logtheta(b_next, X)
+					cllk <- sum(w[,k] * rowSums(y * logtheta))
+					llDIFF <- cllk - cllk_old
+					if (llDIFF < 0) {
+						R <- R * max(2, 2^ceiling(log2(R_suggest / R)))
+						next
+					}
 					# quadratic approximation of the log-likelihood change
 					delta.ll.LQA <- sum((FirstDerivative + b_diff * alpha) * b_diff) / 2
-					z[k] <- llDIFF[k] / delta.ll.LQA
-					if (llDIFF[k] < 0) {
-						if (alpha == 0) { # happens when ridge correction is off, jump to enable
-							R[k] <- R[k] * max(2, 2^ceiling(log2(R_suggest / R[k])))
-						} else {
-							if (verbose) message("llDIFF < 0 when alpha > 0, k=", k, ", R[k]=", R[k])
-							R[k] <- R[k] * 2
-						}
-					}
+					z <- llDIFF / delta.ll.LQA
 				}
+				cllk_old <- cllk
+				b[,,k] <- b_next
+				if (verbose) cat(paste0(.rounding(llDIFF), ", "))
+				if (llDIFF < 0.1) break # this cluster has converged
+				iter <- iter + 1
 			}
-			b <- b_next
-			llValues[nr_iterations + 1] <- sum(cll) + cllConst
-			if(verbose){cat(paste0('i = ', nr_iterations, ', logL = ', round(llValues[nr_iterations + 1],2),
-				', R = ', gsub("NA", "-", paste(R, collapse = ":")),
-				', llDIFF = ', gsub("NA", "-", paste(replace(round(llDIFF,2), is.na(R), NA), collapse = ":")),
-				', z = ', gsub("NA", "-", paste(round(z,3), collapse = ":"))), '\n')}
+			logtheta_out[,,k] <- logtheta
+			if (verbose) cat(paste0("last R: ", R, ", z: ", round(z, 3), "\n"))
 		}
-		result <- vector('list', length=3)
+		result <- vector('list', length=2)
 		result[[1]] <- b
-		result[[2]] <- logtheta
-		result[[3]] <- llValues[1:(nr_iterations+1)]
-		names(result) <- c('b','logtheta','ll')
+		result[[2]] <- logtheta_out
+		names(result) <- c('b','logtheta')
 		return(result)
 
 	} else if(method == 5){
@@ -174,7 +164,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		J <- dim(b)[1]
 		FirstDerivative <- array(data = NA, dim = c(J, p, K))
 		SecondDerivative <- array(data = NA, dim = c(J*p, J*p, K))
-		llValues <- numeric(maxNR+1)
 		nr_iterations <- 0
 
 		pr <- colMeans(w)
@@ -183,7 +172,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
 		FD_const <- apply(w, 2, function(w_k) crossprod(y[,-D], X * w_k))
 		cll <- sum(w * apply(c(y) * logtheta, 3, rowSums)) + cllConst
-		logLikelihoodOld <- llValues[1] <- cll
+		logLikelihoodOld <- cll
 		if(verbose){print(logLikelihoodOld)}
 		R <- R0
 		llDIFF <- 100
@@ -231,7 +220,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 				if (z < 0) R <- R * 2
 			}
 			b <- b_next
-			llValues[nr_iterations + 1] <- logLikelihoodOld <- cll
+			logLikelihoodOld <- cll
 			if(verbose){cat(paste0('i = ', nr_iterations, ', logL = ', round(cll,2), ', R = ', R,
 				', llDIFF = ', round(llDIFF,2), ', z = ', round(z,3)), '\n')}
 			# adjust R
@@ -243,11 +232,10 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		}
 		
 		
-		result <- vector('list', length=3)
+		result <- vector('list', length=2)
 		result[[1]] <- b
 		result[[2]] <- logtheta
-		result[[3]] <- llValues[1:(nr_iterations+1)]
-		names(result) <- c('b','logtheta','ll')
+		names(result) <- c('b','logtheta')
 		return(result)
 
 	}else if(method %in% 3:4){
@@ -275,7 +263,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		J <- dim(b)[1]
 		FirstDerivative <- array(data = NA, dim = c(J, p, K))
 		SecondDerivative <- array(data = NA, dim = c(J*p, J*p, K))
-		llValues <- numeric(maxNR+1)
 		nr_iterations <- 0
 
 		pr <- colMeans(w)
@@ -283,7 +270,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		logtheta <- array(apply(b, 3, .logtheta, X), dim = c(n, D, K))
 		FD_const <- apply(w, 2, function(w_k) crossprod(y[,-D], X * w_k))
 		logLikelihoodOld <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)$ll
-		llValues[1] <- logLikelihoodOld
 		if(verbose){print(logLikelihoodOld)}
 		R <- R0
 		llDIFF <- 100
@@ -333,7 +319,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 				}
 			}
 			b <- b_next
-			llValues[nr_iterations + 1] <- logLikelihoodOld <- logLikelihoodNew
+			logLikelihoodOld <- logLikelihoodNew
 			if(verbose){cat(paste0('i = ', nr_iterations, ', logL = ', round(logLikelihoodNew,2),
 				', R = ', R, ', llDIFF = ', round(llDIFF,2), ', z = ', round(z,3)), '\n')}
 			if (method == 3) next
@@ -346,11 +332,10 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		}
 		
 		
-		result <- vector('list', length=3)
+		result <- vector('list', length=2)
 		result[[1]] <- b
 		result[[2]] <- logtheta
-		result[[3]] <- llValues
-		names(result) <- c('b','logtheta','ll')
+		names(result) <- c('b','logtheta')
 		return(result)
 
 	}else if(method %in% 1:2){
@@ -378,7 +363,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		J <- dim(b)[1]
 		FirstDerivative <- array(data = NA, dim = c(J, p, K))
 		SecondDerivative <- array(data = NA, dim = c(J*p, J*p, K))
-		llValues <- numeric(maxNR+1)
 		nr_iterations <- 0
 
 		pr <- colMeans(w)
@@ -389,7 +373,6 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		FD_const <- apply(w, 2, function(w_k) crossprod(y[,-D], X * w_k))
 
 		logLikelihoodOld <- mixLoglikelihood_GLM(y, logtheta, pr, ystat = ystat)$ll
-		llValues[1] <- logLikelihoodOld
 		if(verbose){print(logLikelihoodOld)}
 
 		derivNormDiff <- -1
@@ -429,7 +412,7 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 					}
 				}
 			}
-			llValues[nr_iterations + 1] <- logLikelihoodOld <- logLikelihoodNew
+			logLikelihoodOld <- logLikelihoodNew
 			if(verbose){cat(paste0('i = ', nr_iterations, ', logL = ', round(logLikelihoodNew,2),
 				', stepSize = ', stepSize, ', llDIFF = ', round(derivNormDiff,2)), '\n')}
 			if (terminateNR) break
@@ -437,11 +420,10 @@ newton_raphson_mstep <- function(y, X, b, w, maxNR = 5, R0 = 0.1, method = 6, ve
 		}
 		
 		
-		result <- vector('list', length=3)
+		result <- vector('list', length=2)
 		result[[1]] <- b
 		result[[2]] <- logtheta
-		result[[3]] <- llValues[1:(nr_iterations+1)]
-		names(result) <- c('b','logtheta','ll')
+		names(result) <- c('b','logtheta')
 		return(result)
 
 	}
