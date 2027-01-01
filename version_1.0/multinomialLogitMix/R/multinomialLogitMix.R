@@ -666,7 +666,6 @@ mix_mnm_logistic <- function(y, X, Kmax = 10, maxIter = 100, emthreshold = 1e-8,
 	p <- dim(X)[2]
 	n <- dim(y)[1]
 	D <- dim(y)[2]
-	thresh <- -744
 	ystat <- .ystat(y)
 #	set.seed(1)
 	runEM <- vector('list',length = Kmax)
@@ -749,14 +748,8 @@ mix_mnm_logistic <- function(y, X, Kmax = 10, maxIter = 100, emthreshold = 1e-8,
 
 		cat('\n')
 		bic[K] <- -2*tail(runEM[[K]]$logLikelihood, 1) + (K - 1 + K * (D - 1) * p)*log(n) 
-		nz <- runEM[[K]]$posteriorProbabilities
-		ind <- 1:K
-		for (i in 1:n) {
-			index <- ind[nz[i, ] < exp(thresh)]
-			nz[i, index] <- rep(exp(thresh), length(index))
-			nz[i, ] <- nz[i, ]/sum(nz[i, ])
-		}
-		iclbic[K] <- bic[K] - 2 * sum(nz * log(nz))
+		w <- runEM[[K]]$posteriorProbabilities
+		iclbic[K] <- bic[K] - 2 * sum(ifelse(w < .Machine$double.xmin, 0, w * log(w)))
 		if(plotting){
 			matplot( cbind(bic[1:K], iclbic[1:K]), type='b', xlab = 'K', 
 				ylab='criterion',lwd=1.5, col=c('blue', 'darkorange'),pch = c(0,1) )
